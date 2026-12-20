@@ -182,6 +182,7 @@ def getEmbeddedFileAttachments(pdfFile, version=None):
         spec, specId = _resolve(pdfFile, valueRef, last)
         info = fileSpecInfo(pdfFile, spec, last) or {}
         streamId = info.get("stream_id")
+        navId = specId if specId is not None else streamId
         attachments.append(
             {
                 "source": "embedded_files",
@@ -189,9 +190,9 @@ def getEmbeddedFileAttachments(pdfFile, version=None):
                 "page": None,
                 "object_id": specId,
                 "name_tree_key": name,
-                "nav_id": streamId,
-                "nav_version": _lastDefiningVersion(pdfFile, streamId, last),
-                **info,
+                "nav_id": navId,
+                "nav_version": _lastDefiningVersion(pdfFile, navId, last),
+                "stream_version": _lastDefiningVersion(pdfFile, streamId, last), **info
             }
         )
     return attachments
@@ -217,16 +218,16 @@ def getAnnotationAttachments(pdfFile, version=None):
         else:
             location = "orphan annotation (not linked to any page)"
         streamId = info.get("stream_id")
-        if streamId is not None:
-            navId = streamId
-            navVersion = _lastDefiningVersion(pdfFile, streamId, last)
-        else:
+        if comment["object_id"] is not None:
             navId = comment["object_id"]
             navVersion = (
                 comment["history"][-1]["version"]
                 if comment["history"]
                 else comment["version"]
             )
+        else:
+            navId = streamId
+            navVersion = _lastDefiningVersion(pdfFile, navId, last)
         attachments.append(
             {
                 "source": "annotation",
@@ -236,6 +237,7 @@ def getAnnotationAttachments(pdfFile, version=None):
                 "name_tree_key": None,
                 "nav_id": navId,
                 "nav_version": navVersion,
+                "stream_version": _lastDefiningVersion(pdfFile, streamId, last), 
                 **info,
             }
         )
@@ -620,7 +622,7 @@ def analyzeAttachments(pdfFile, version=None, rulesDir=RULES_DIR):
                 "is_suspicious": None,
             }
             continue
-        streamVersion = attachment.get("nav_version")
+        streamVersion = attachment.get("stream_version")
         if streamVersion is None:
             attachment["security_analysis"] = {
                 "status": "error",

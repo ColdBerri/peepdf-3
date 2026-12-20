@@ -7384,7 +7384,7 @@ class PDFFile:
     def analyzeAttachments(self, version=None):
         """
         Every attachment as of 'version', each with
-        a local static security analysis in attachment["security_analisys"]
+        a local static security analysis in attachment["security_analysis"]
         """
         return _analyzeAttachments(self, version)
 
