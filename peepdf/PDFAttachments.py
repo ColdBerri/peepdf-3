@@ -32,7 +32,7 @@ import math
 import hashlib
 import os
 from collections import Counter
-
+import copy
 try:
     import yara
 except ImportError:
@@ -42,6 +42,10 @@ try:
     from peepdf.PDFComments import _catalog, _resolve, fileSpecInfo, getComments
 except ModuleNotFoundError:
     from PDFComments import _catalog, _resolve, fileSpecInfo, getComments
+
+MAX_ANALYSIS_BYTES = 64 * 1024 * 1024
+MAX_TOTAL_ANALYSIS_BYTES = 256 * 1024 * 1024
+BOMB_RATIO_THRESHOLD = 100
 
 MAX_NAME_TREE_NODES = 10000
 MAX_NAME_TREE_DEPTH = 64
@@ -427,6 +431,9 @@ def analyzePayload(
     declaredSize=None,
     declaredMd5=None,
     yaraErrors=None,
+    realSize = None,
+    truncated = None,
+    encodedSize = None,
 ):
     """
     Perform local static security analysis on an extracted payload:
@@ -449,7 +456,9 @@ def analyzePayload(
 
     yaraHits = []
     yaraError = None
-    if compiledRules is not None:
+    if truncated:
+        yaraStatus = "skipped_size_limit"
+    elif compiledRules is not None:
         try:
             matches = compiledRules.match(data=data, timeout=YARA_TIMEOUT_SECONDS)
             yaraHits = [f"{m.namespace}:{m.rule}" for m in matches]
@@ -482,12 +491,13 @@ def analyzePayload(
         )
     )
     sizeMismatch = (
-        declaredSize is not None
+        not truncated
+        and declaredSize is not None
         and isinstance(declaredSize, int)
         and declaredSize != len(data)
     )
     md5Mismatch = False
-    if declaredMd5:
+    if declaredMd5 and not truncated:
         # /CheckSum is a 16-byte string; it may also arrive already in hex
         declared = declaredMd5
         if isinstance(declared, (bytes, bytearray)):
@@ -496,6 +506,11 @@ def analyzePayload(
             declared = declared.encode("latin-1", "replace").hex()
         md5Mismatch = declared.lower() != md5
 
+    realSize = len(data) if realSize is None else realSize
+    ratio = round(realSize / encodedSize, 1) if encodedSize else None
+    possibleBomb = bool(
+        truncated and ratio is not None and ratio >= BOMB_RATIO_THRESHOLD
+    )
     indicators = {
         "high_entropy": highEntropy,
         "high_risk_file_type": highRiskType,
@@ -504,6 +519,7 @@ def analyzePayload(
         "size_mismatch": sizeMismatch,
         "checksum_mismatch": md5Mismatch,
         "local_yara_detection": bool(yaraHits),
+        "possible_decompression_bomb": possibleBomb,
     }
     triggered = (
         highEntropy
@@ -513,20 +529,24 @@ def analyzePayload(
         or sizeMismatch
         or md5Mismatch
         or bool(yaraHits)
+        or possibleBomb
     )
     if triggered:
         isSuspicious = True
-    elif yaraStatus in ("error", "not_configured"):
+    elif yaraStatus in ("error", "not_configured", "skipped_size_limit"):
         # Nothing found, but the scan was incomplete: no verdict
         isSuspicious = None
     else:
         isSuspicious = False
-
     result = {
         "status": "analyzed",
         "size_bytes": len(data),
+        "analyzed_bytes": len(data),
+        "truncated": truncated,
+        "compression_ratio": ratio,
         "sha256": hashlib.sha256(data).hexdigest(),
         "md5": md5,
+        "hashes_of": "prefix" if truncated else "full",
         "entropy": entropyVal,
         "true_file_type": magicType,
         "local_yara_status": yaraStatus,
@@ -541,38 +561,40 @@ def analyzePayload(
     return result
 
 
-def _getStreamBytes(pdfObj):
+def _getStreamBytes(pdfObj, maxBytes = MAX_ANALYSIS_BYTES):
     """
-    Return the decoded bytes of a PDF stream object.
-    Streams without /Filter are already plain data: peepdf's decode()
-    returns (-1, 'Not encoded stream') for them, which is not an error.
+    Return (data, realLength, truncated) for a PDF stream object.
+    The stream is decoded at parse time, so decodedStream is reused
+    when present instead of decoding it a second time. Only the first
+    maxBytes are converted, to bound memory on decompression bombs.
     """
     if pdfObj.getType() != "stream":
         raise ValueError("Attachment object is not a stream")
-    if hasattr(pdfObj, "isEncoded"):
-        isEncoded = pdfObj.isEncoded()
-    else:
-        isEncoded = pdfObj.getElementByName("/Filter") is not None
-    if isEncoded:
-        decodeResult = pdfObj.decode()
-        if not isinstance(decodeResult, tuple) or len(decodeResult) < 2:
-            raise ValueError("Unexpected stream decoding result")
-        if decodeResult[0] == -1:
-            raise ValueError(f"Stream decoding failed: {decodeResult[1]}")
-        if getattr(pdfObj, "decodingError", False):
-            raise ValueError("Stream decoding failed")
-        rawData = pdfObj.decodedStream
-    else:
-        rawData = pdfObj.decodedStream
-        if not rawData and hasattr(pdfObj, "getRawStream"):
+    rawData = pdfObj.decodedStream
+    if not rawData:
+        if pdfObj.isEncoded():
+            decodeResult = pdfObj.decode()
+            if not isinstance(decodeResult, tuple) or len(decodeResult) <2:
+                raise ValueError("Unexpected stream decoding result")
+            if decodedResult[0] == -1:
+                raise ValueError(f"Stream decoding failed: {decodedResult[1]}")
+            rawData = pdfObj.decodedStream
+        elif hasattr(pdfObj, "getRawStream"):
             rawData = pdfObj.getRawStream()
-    if isinstance(rawData, bytearray):
-        return bytes(rawData)
-    if isinstance(rawData, str):
-        return rawData.encode("latin-1")
-    if isinstance(rawData, bytes):
-        return rawData
-    raise TypeError("Decoded stream is not binary data")
+    if getattr(pdfObj, "decodingError", False):
+        raise ValueError("Stream decoding failed")
+    if rawData is None:
+        rawData = b""
+    realLength = len(rawData)
+    truncated = realLength > maxBytes
+    chunk = rawData[:maxBytes]
+    if isinstance(chunk, str):
+        chunk = chunk.encode("latin-1")
+    elif isinstance(chunk, bytearray):
+        chunk = bytes(chunk)
+    elif not isinstance(chunk, bytes):
+        raise TypeError("Decoded stream in binary data")
+    return chunk, realLength, truncated
 
 
 def _declaredParamsSize(pdfFile, streamObj, version):
@@ -613,6 +635,8 @@ def analyzeAttachments(pdfFile, version=None, rulesDir=RULES_DIR):
     """
     compiledRules, yaraErrors = loadYaraRules(rulesDir)
     attachments = getAttachments(pdfFile, version)
+    cache = {}
+    totalBytes = 0
     for attachment in attachments:
         streamId = attachment.get("stream_id")
         if streamId is None:
@@ -631,18 +655,36 @@ def analyzeAttachments(pdfFile, version=None, rulesDir=RULES_DIR):
             }
             continue
         try:
+            key = (streamId, streamVersion, attachment.get("file_name"))
+            if key in cache:
+                attachment["security_analysis"] = copy.deepcopy(cache[key])
+                continue
+            if totalBytes >= MAX_TOTAL_ANALYSIS_BYTES:
+                attachment["security_analysis"] = {
+                    "status": "skipped_budget",
+                    "error": "Total analysis size reached",
+                    "is_suspicious": None,
+                }
+                continue            
             pdfObj = pdfFile.body[streamVersion].getObject(streamId)
             if pdfObj is None:
                 raise ValueError("PDF object not found")
-            rawData = _getStreamBytes(pdfObj)
-            attachment["security_analysis"] = analyzePayload(
+            rawData, realLength, truncated = _getStreamBytes(pdfObj)
+            totalBytes += len(rawData)
+            encoded = pdfObj.getRawStream() if hasattr(pdfObj, "getRawStream") else None
+            analysis = analyzePayload(
                 rawData,
                 compiledRules,
                 fileName=attachment.get("file_name"),
                 declaredSize=_declaredParamsSize(pdfFile, pdfObj, streamVersion),
                 declaredMd5=attachment.get("checksum_md5"),
                 yaraErrors=yaraErrors,
+                realSize=realLength,
+                truncated=truncated,
+                encodedSize=len(encoded) if encoded else None,
             )
+            cache[key] = analysis
+            attachment["security_analysis"] = copy.deepcopy(analysis)
         except Exception as error:
             analysisError = {
                 "status": "error",

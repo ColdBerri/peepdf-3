@@ -389,6 +389,10 @@ class PDFConsole(cmd.Cmd):
             lines.append(f'  Error: {analysis["error"]}')
         if analysis["status"] == "analyzed":
             lines.append(f'    Decoded size: {analysis["size_bytes"]:,} bytes')
+            lines.append(f'    Analyzed only first {analysis["analyzed_bytes"]:,} bytes '
+                         f'    (compression ratio {analysis.get("compression_ratio")});'
+                         f"    hashes refer to this prefix"
+                        )
             lines.append(f'    SHA256: {analysis["sha256"]}')
             lines.append(f'    MD5: {analysis["md5"]}')
             lines.append(f'    Entropy: {analysis["entropy"]}')

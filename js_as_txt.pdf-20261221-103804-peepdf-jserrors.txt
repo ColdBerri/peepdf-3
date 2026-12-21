@@ -1,0 +1,1 @@
+ReferenceError: ActiveXObject is not defined (  @ 1 : 9 )  -> var sh = new ActiveXObject("WScript.Shell");
