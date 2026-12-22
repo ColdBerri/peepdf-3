@@ -43,6 +43,8 @@ try:
 except ModuleNotFoundError:
     from PDFComments import _catalog, _resolve, fileSpecInfo, getComments
 
+SEVERITY_ORDER = ("none", "info", "low", "medium", "high", "critical")
+
 MAX_ANALYSIS_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_ANALYSIS_BYTES = 256 * 1024 * 1024
 BOMB_RATIO_THRESHOLD = 100
@@ -90,8 +92,6 @@ SCRIPT_EXTENSIONS = (
     ".sh",
     ".py",
     ".pl",
-    ".lnk",
-    ".scr",
 )
 EXECUTABLE_EXTENSIONS = (
     ".exe",
@@ -104,20 +104,32 @@ EXECUTABLE_EXTENSIONS = (
     ".dylib",
     ".jar",
     ".apk",
+    ".scr",
+    ".cpl",
+    ".ocx",
+    ".pif",
 )
-MACRO_EXTENSIONS = (
+SHORTCUT_EXTENSIONS = (
+    ".lnk",
+    ".url",
+)
+MACRO_ENABLED_EXTENSIONS = (
     ".docm",
     ".xlsm",
     ".pptm",
     ".dotm",
     ".xltm",
     ".xlam",
+)
+LEGACY_OFFICE_EXTENSIONS=(
     ".doc",
+    ".dot",
     ".xls",
+    ".xlt",
     ".ppt",
+    ".pot",
     ".rtf",
 )
-
 
 def _nameTreeEntries(pdfFile, node, version, seen, depth=0):
     """
@@ -378,9 +390,42 @@ def _extensionRisk(fileName):
         return "executable"
     if lower.endswith(SCRIPT_EXTENSIONS):
         return "script"
-    if lower.endswith(MACRO_EXTENSIONS):
-        return "macro_capable_document"
+    if lower.endswith(SHORTCUT_EXTENSIONS):
+        return "shortcut"
+    if lower.endswith(MACRO_ENABLED_EXTENSIONS):
+        return "macro_enabled_document"
+    if lower.endswith(LEGACY_OFFICE_EXTENSIONS):
+        return "legacy_office_document"
     return None
+
+#Name of the VBA project storage inside of the OLE2 file (UTF-16LE)
+OLE_VBA_MARKER = "_VBA_PROJECT".encode("utf-16-le")
+OOXML_VBA_MARKER = b"vbaProject.bin"
+
+def hasVbaMacros(data, magicType):
+    """
+    Cheap check for VBA macros in Office files, based on content
+    rather than extension
+    """
+    if magicType.startswith("OLE2"):
+        return OLE_VBA_MARKER in data
+    if magicType.startswith("ZIP"):
+        return OOXML_VBA_MARKER in data
+    return False
+
+def _finding(findingId, severity, detail):
+    return {"id": findingId, "severity": severity, "detail": detail}
+
+def _overallRisk(findings, scanComplete):
+    """
+    Highest severity among findings. With no findings, 'none'
+    only if every check could run, otherwise 'unknown'
+    """
+    if findings:
+        return max(
+            (f["severity"] for f in findings), key=SEVERITY_ORDER.index
+        )
+    return "none" if scanComplete else "unknown"
 
 
 _compiledRulesCache = {}
@@ -432,7 +477,7 @@ def analyzePayload(
     declaredMd5=None,
     yaraErrors=None,
     realSize = None,
-    truncated = None,
+    truncated = False,
     encodedSize = None,
 ):
     """
@@ -445,10 +490,10 @@ def analyzePayload(
         return {
             "status": "error",
             "error": "Payload must be binary data",
-            "is_suspicious": None,
+            "risk": "unknown",
         }
     if not data:
-        return {"status": "empty", "is_suspicious": None}
+        return {"status": "empty", "risk": "unknown"}
     data = bytes(data)
     entropyVal = calculateEntropy(data)
     magicType = checkMagicBytes(data)
@@ -456,12 +501,20 @@ def analyzePayload(
 
     yaraHits = []
     yaraError = None
+    yaraSeverity = "high"
     if truncated:
         yaraStatus = "skipped_size_limit"
     elif compiledRules is not None:
         try:
             matches = compiledRules.match(data=data, timeout=YARA_TIMEOUT_SECONDS)
             yaraHits = [f"{m.namespace}:{m.rule}" for m in matches]
+            declared = [
+                str(m.meta.get("severity", "")).lower()
+                for m in matches
+                if str(m.meta.get("severity", "")).lower() in SEVERITY_ORDER
+            ]
+            if declared:
+                yaraSeverity = max(declared, key=SEVERITY_ORDER.index)
             yaraStatus = "scanned"
         except Exception as error:
             yaraStatus = "error"
@@ -511,36 +564,75 @@ def analyzePayload(
     possibleBomb = bool(
         truncated and ratio is not None and ratio >= BOMB_RATIO_THRESHOLD
     )
-    indicators = {
-        "high_entropy": highEntropy,
-        "high_risk_file_type": highRiskType,
-        "risky_extension": extRisk,
-        "extension_mismatch": extensionMismatch,
-        "size_mismatch": sizeMismatch,
-        "checksum_mismatch": md5Mismatch,
-        "local_yara_detection": bool(yaraHits),
-        "possible_decompression_bomb": possibleBomb,
-    }
-    triggered = (
-        highEntropy
-        or highRiskType
-        or extRisk is not None
-        or extensionMismatch
-        or sizeMismatch
-        or md5Mismatch
-        or bool(yaraHits)
-        or possibleBomb
-    )
-    if triggered:
-        isSuspicious = True
-    elif yaraStatus in ("error", "not_configured", "skipped_size_limit"):
-        # Nothing found, but the scan was incomplete: no verdict
-        isSuspicious = None
-    else:
-        isSuspicious = False
+    ext = os.path.splitext(str(fileName))[1].lower()if fileName else ""
+    findings=[]
+    if possibleBomb:
+        findings.append(_finding(
+            "possible_decompression_bomb", "high",
+            f"Expands about {ratio}x; only the first {len(data):,} bytes were analyzed",
+        ))
+    if extensionMismatch:
+        severity = "critical" if (highRiskType or magicType == "Script (shebang)") else "medium"
+        findings.append(_finding(
+            "extension_mismatch", severity,
+            f"Declared '{ext or 'no extension'}' but content is {magicType}",
+        ))
+    elif highRiskType:
+        findings.append(_finding(
+            "executable_content", "high", f"Content is {magicType}",
+        ))
+    if extRisk == "executable" and not highRiskType:
+        findings.append(_finding(
+            "executable_extension", "medium",
+            f"Executable extension '{ext}', content not recognized as executable",
+        )) 
+    if extRisk == "script":
+        findings.append(_finding(
+            "script_extension", "medium",
+            f"Script extension '{ext}'"
+        ))
+    if extRisk == "shortcut":
+        findings.append(_finding(
+            "shortcut_extension", "medium",
+            f"Shortcut extension '{ext}'"
+        ))
+    if extRisk == "macro_enabled_document":
+        findings.append(_finding(
+            "macro_enabled_document", "medium",
+            f"Macro enabled Office extension '{ext}'"
+        ))
+    if hasVbaMacros(data, magicType):
+        findings.append(_finding(
+            "vba_macros", "high",
+            "VBA macro project found in the content",
+        ))
+    elif extRisk == "legacy_office_document":
+        findings.append(_finding(
+            "legacy_office_document", "info",
+            f"Legacy format '{ext}' can carry macros; none found"
+        ))
+    if highEntropy:
+        findings.append(_finding(
+            "high_entropy", "low", f"Entropy {entropyVal} on a non-compressed type"
+        ))
+    if sizeMismatch:
+        findings.append(_finding(
+            "size_mismatch", "low",
+            f"/Params /Size says {declaredSize:,}, decoded data is {len(data):,}",
+        ))
+    if md5Mismatch:
+        findings.append(_finding(
+            "checksum_mismatch", "medium", "/CheckSum MD5 does not match content",
+        ))
+    if yaraHits:
+        findings.append(_finding(
+            "yara_match", yaraSeverity, "Matched: " + ", ".join(yaraHits),
+        ))
+    scanComplete = yaraStatus not in ("error", "not_configured", "skipped_size_limit")
+    risk = _overallRisk(findings, scanComplete)
     result = {
         "status": "analyzed",
-        "size_bytes": len(data),
+        "size_bytes": realSize,
         "analyzed_bytes": len(data),
         "truncated": truncated,
         "compression_ratio": ratio,
@@ -551,8 +643,8 @@ def analyzePayload(
         "true_file_type": magicType,
         "local_yara_status": yaraStatus,
         "local_yara_matches": yaraHits,
-        "indicators": indicators,
-        "is_suspicious": isSuspicious,
+        "findings": findings,
+        "risk": risk,
     }
     if yaraError:
         result["yara_error"] = yaraError
@@ -576,8 +668,8 @@ def _getStreamBytes(pdfObj, maxBytes = MAX_ANALYSIS_BYTES):
             decodeResult = pdfObj.decode()
             if not isinstance(decodeResult, tuple) or len(decodeResult) <2:
                 raise ValueError("Unexpected stream decoding result")
-            if decodedResult[0] == -1:
-                raise ValueError(f"Stream decoding failed: {decodedResult[1]}")
+            if decodeResult[0] == -1:
+                raise ValueError(f"Stream decoding failed: {decodeResult[1]}")
             rawData = pdfObj.decodedStream
         elif hasattr(pdfObj, "getRawStream"):
             rawData = pdfObj.getRawStream()
@@ -593,7 +685,7 @@ def _getStreamBytes(pdfObj, maxBytes = MAX_ANALYSIS_BYTES):
     elif isinstance(chunk, bytearray):
         chunk = bytes(chunk)
     elif not isinstance(chunk, bytes):
-        raise TypeError("Decoded stream in binary data")
+        raise TypeError("Decoded stream is not in binary data")
     return chunk, realLength, truncated
 
 
@@ -617,13 +709,11 @@ def _declaredParamsSize(pdfFile, streamObj, version):
         return None
 
 
-def suspiciousLabel(analysis):
-    value = analysis.get("is_suspicious")
-    if value is True:
-        return "YES"
-    if value is False:
-        return "no"
-    return "unknown"
+def riskLabel(analysis):
+    risk = analysis.get("risk", "unknown")
+    if risk in SEVERITY_ORDER and SEVERITY_ORDER.index(risk) >= SEVERITY_ORDER.index("medium"):
+        return risk.upper()
+    return risk 
 
 
 def analyzeAttachments(pdfFile, version=None, rulesDir=RULES_DIR):
@@ -643,7 +733,7 @@ def analyzeAttachments(pdfFile, version=None, rulesDir=RULES_DIR):
             # there is no embedded data to analyse
             attachment["security_analysis"] = {
                 "status": "no_embedded_stream",
-                "is_suspicious": None,
+                "risk": "unknown",
             }
             continue
         streamVersion = attachment.get("stream_version")
@@ -651,7 +741,7 @@ def analyzeAttachments(pdfFile, version=None, rulesDir=RULES_DIR):
             attachment["security_analysis"] = {
                 "status": "error",
                 "error": "Stream object not found in any revision",
-                "is_suspicious": None,
+                "risk": "unknown",
             }
             continue
         try:
@@ -663,7 +753,7 @@ def analyzeAttachments(pdfFile, version=None, rulesDir=RULES_DIR):
                 attachment["security_analysis"] = {
                     "status": "skipped_budget",
                     "error": "Total analysis size reached",
-                    "is_suspicious": None,
+                    "risk": "unknown",
                 }
                 continue            
             pdfObj = pdfFile.body[streamVersion].getObject(streamId)
@@ -689,7 +779,7 @@ def analyzeAttachments(pdfFile, version=None, rulesDir=RULES_DIR):
             analysisError = {
                 "status": "error",
                 "error": f"Attachment analysis failed: {error}",
-                "is_suspicious": None,
+                "risk": "unknown",
             }
             if yaraErrors:
                 analysisError["yara_rule_errors"] = dict(yaraErrors)

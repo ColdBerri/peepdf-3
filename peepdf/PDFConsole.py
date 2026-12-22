@@ -83,7 +83,7 @@ try:
     from peepdf.PDFFilters import decodeStream, encodeStream
     from peepdf.PDFVulns import vulnsDict
     from peepdf.PDFEnDec import JJDecoder
-    from peepdf.PDFAttachments import suspiciousLabel as _suspiciousLabel
+    from peepdf.PDFAttachments import riskLabel as _riskLabel
 
 except ModuleNotFoundError:
     from PDFUtils import (
@@ -132,7 +132,7 @@ except ModuleNotFoundError:
     from PDFFilters import decodeStream, encodeStream
     from PDFVulns import vulnsDict
     from PDFEnDec import JJDecoder
-    from PDFAttachments import suspiciousLabel as _suspiciousLabel
+    from PDFAttachments import riskLabel as _riskLabel
 
 try:
     from colorama import init, Fore, Style
@@ -325,7 +325,7 @@ class PDFConsole(cmd.Cmd):
         if not verbose:
             headers = ["Location", "File Name", "Size", "MIME Type"]
             if scan:
-                headers += ["True Type", "Suspicious"]
+                headers += ["True Type", "Risk"]
             table = PrettyTable(headers)
             table.set_style(self._tableStyle())
             table.align = "l"
@@ -341,10 +341,12 @@ class PDFConsole(cmd.Cmd):
                     analysis = attachment["security_analysis"]
                     row += [
                         analysis.get("true_file_type") or analysis["status"],
-                        _suspiciousLabel(analysis),
+                        _riskLabel(analysis),
                     ]
                 table.add_row(row)
             output = str(table)
+            if scan:
+                output += newLine + self._riskSummary(attachments)
         else:
             blocks = []
             for attachment in attachments:
@@ -380,19 +382,39 @@ class PDFConsole(cmd.Cmd):
                     lines.extend(self._analysisLines(attachment["security_analysis"]))
                 blocks.append(newLine.join(lines))
             output = (newLine * 2).join(blocks)
+            if scan:
+                output += newLine * 2 + self._riskSummary(attachments)
         self.log_output("attachments " + argv, output)
+
+    @staticmethod
+    def _riskSummary(attachments):
+        """
+        One line counting attachments per risk level, highest first,
+        e.g. "Risk summary: 1 critical, 1 high, 3 unknown".
+        """
+        order = ("critical", "high", "medium", "low", "info", "none", "unknown")
+        counts = {}
+        for attachment in attachments:
+            risk = (attachment.get("security_analysis") or {}).get("risk", "unknown")
+            if risk not in order:
+                risk = "unknown"
+            counts[risk] = counts.get(risk, 0) + 1
+        summary = ", ".join(f"{counts[r]} {r}" for r in order if counts.get(r))
+        return f"Risk summary: {summary}"
 
     def _analysisLines(self, analysis):
         lines = ["  Security analysis:"]
         lines.append(f'    Status: {analysis["status"]}')
         if analysis.get("error"):
-            lines.append(f'  Error: {analysis["error"]}')
+            lines.append(f'    Error: {analysis["error"]}')
         if analysis["status"] == "analyzed":
             lines.append(f'    Decoded size: {analysis["size_bytes"]:,} bytes')
-            lines.append(f'    Analyzed only first {analysis["analyzed_bytes"]:,} bytes '
-                         f'    (compression ratio {analysis.get("compression_ratio")});'
-                         f"    hashes refer to this prefix"
-                        )
+            if analysis.get("truncated"):
+                lines.append(
+                    f'    Analyzed only the first {analysis["analyzed_bytes"]:,} bytes '
+                    f'(compression ratio {analysis.get("compression_ratio")}); '
+                    f"hashes refer to this prefix"
+                )
             lines.append(f'    SHA256: {analysis["sha256"]}')
             lines.append(f'    MD5: {analysis["md5"]}')
             lines.append(f'    Entropy: {analysis["entropy"]}')
@@ -401,17 +423,21 @@ class PDFConsole(cmd.Cmd):
             if analysis["local_yara_matches"]:
                 yaraLine += " - " + ", ".join(analysis["local_yara_matches"])
             lines.append(yaraLine)
-            active = [
-                f"{name}={value}" if not isinstance(value, bool) else name
-                for name, value in analysis["indicators"].items()
-                if value
-            ]
-            lines.append(f'    Indicators: {", ".join(active) or "none"}')
+            findings = analysis.get("findings") or []
+            if findings:
+                lines.append("    Findings:")
+                for finding in findings:
+                    lines.append(
+                        f'      [{finding["severity"].upper()}] '
+                        f'{finding["id"]}: {finding["detail"]}'
+                    )
+            else:
+                lines.append("    Findings: none")
         if analysis.get("yara_error"):
             lines.append(f'    YARA error: {analysis["yara_error"]}')
         for ruleFile, error in (analysis.get("yara_rule_errors") or {}).items():
             lines.append(f"    YARA rule skipped: {ruleFile} : {error}")
-        lines.append(f"    Suspicious: {_suspiciousLabel(analysis)}")
+        lines.append(f"    Risk: {_riskLabel(analysis)}")
         return lines
 
     def help_attachments(self):
@@ -427,9 +453,14 @@ class PDFConsole(cmd.Cmd):
             f"scan: also run a local static analysis of each embedded file "
             f"(hashes, entropy, magic bytes, extension and integrity checks, "
             f"YARA rules in peepdf/rules if yara-python is installed). "
-            f"Nothing is executed and nothing is sent over the network. "
-            f"Suspicious = unknown means no indicator fired but the YARA "
-            f"scan could not run.{newLine}"
+            f"Nothing is executed and nothing is sent over the network.{newLine}"
+        )
+        print(
+            f"Risk is the highest severity among the findings of each file: "
+            f"none, info, low, medium, high or critical. 'unknown' means no "
+            f"finding was raised but part of the analysis could not run "
+            f"(YARA unavailable, or the file was larger than the analysis "
+            f"limit and only its beginning was checked).{newLine}"
         )
 
     def do_bytes(self, argv):
