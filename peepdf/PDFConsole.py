@@ -459,8 +459,10 @@ class PDFConsole(cmd.Cmd):
             f"Risk is the highest severity among the findings of each file: "
             f"none, info, low, medium, high or critical. 'unknown' means no "
             f"finding was raised but part of the analysis could not run "
-            f"(YARA unavailable, or the file was larger than the analysis "
-            f"limit and only its beginning was checked).{newLine}"
+            f"(some YARA rules file failed to compile, the YARA scan failed, "
+            f"or the file was larger than the anlysis limit and only its "
+            f"beginning was checked). Without yara-python or without no rules, "
+            f"YARA is simply skipped and does not make the result unknown.{newLine}"
         )
 
     def do_bytes(self, argv):

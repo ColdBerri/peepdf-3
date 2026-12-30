@@ -440,11 +440,11 @@ def loadYaraRules(rulesDir=RULES_DIR):
     """
     if rulesDir in _compiledRulesCache:
         return _compiledRulesCache[rulesDir]
-    errors = {}
     if yara is None:
-        result = (None, {"yara": "yara-python is not installed"})
+        result = (None, {}, "not_installed")
         _compiledRulesCache[rulesDir] = result
         return result
+    errors = {}
     goodFiles = {}
     if os.path.isdir(rulesDir):
         for filename in sorted(os.listdir(rulesDir)):
@@ -464,7 +464,15 @@ def loadYaraRules(rulesDir=RULES_DIR):
             )
         except yara.Error as error:
             errors["<combined>"] = str(error)
-    result = (compiledRules, errors)
+    if not goodFiles and not errors:
+        status = "no_rules"
+    elif compiledRules is None:
+        status = "error"
+    elif errors:
+        status = "partial"
+    else:
+        status = "ready"   
+    result = (compiledRules, errors, status)
     _compiledRulesCache[rulesDir] = result
     return result
 
@@ -479,6 +487,7 @@ def analyzePayload(
     realSize = None,
     truncated = False,
     encodedSize = None,
+    yaraLoadStatus = "ready",
 ):
     """
     Perform local static security analysis on an extracted payload:
@@ -502,9 +511,14 @@ def analyzePayload(
     yaraHits = []
     yaraError = None
     yaraSeverity = "high"
-    if truncated:
+
+    if yaraLoadStatus in ("not_installed", "no_rules"):
+        yaraStatus = yaraLoadStatus
+    elif yaraLoadStatus == "error":
+        yaraStatus = "error"
+    elif truncated:
         yaraStatus = "skipped_size_limit"
-    elif compiledRules is not None:
+    else:
         try:
             matches = compiledRules.match(data=data, timeout=YARA_TIMEOUT_SECONDS)
             yaraHits = [f"{m.namespace}:{m.rule}" for m in matches]
@@ -515,17 +529,10 @@ def analyzePayload(
             ]
             if declared:
                 yaraSeverity = max(declared, key=SEVERITY_ORDER.index)
-            yaraStatus = "scanned"
+            yaraStatus = "partial" if yaraLoadStatus == "partial" else "scanned"
         except Exception as error:
             yaraStatus = "error"
             yaraError = str(error)
-    elif yaraErrors:
-        yaraStatus = "error"
-    else:
-        yaraStatus = "not_configured"
-    if yaraErrors:
-        if yaraStatus == "scanned":
-            yaraStatus = "partial"
 
     extRisk = _extensionRisk(fileName)
     highRiskType = magicType.startswith(EXECUTABLE_TYPES)
@@ -628,7 +635,7 @@ def analyzePayload(
         findings.append(_finding(
             "yara_match", yaraSeverity, "Matched: " + ", ".join(yaraHits),
         ))
-    scanComplete = yaraStatus not in ("error", "not_configured", "skipped_size_limit")
+    scanComplete = not truncated and yaraStatus in ("scanned", "not_installed", "no_rules")
     risk = _overallRisk(findings, scanComplete)
     result = {
         "status": "analyzed",
@@ -723,7 +730,7 @@ def analyzeAttachments(pdfFile, version=None, rulesDir=RULES_DIR):
     YARA rules are compiled locally. No external services
     or online threat intelligence APIs are used.
     """
-    compiledRules, yaraErrors = loadYaraRules(rulesDir)
+    compiledRules, yaraErrors, yaraLoadStatus = loadYaraRules(rulesDir)
     attachments = getAttachments(pdfFile, version)
     cache = {}
     totalBytes = 0
@@ -772,6 +779,7 @@ def analyzeAttachments(pdfFile, version=None, rulesDir=RULES_DIR):
                 realSize=realLength,
                 truncated=truncated,
                 encodedSize=len(encoded) if encoded else None,
+                yaraLoadStatus=yaraLoadStatus,
             )
             cache[key] = analysis
             attachment["security_analysis"] = copy.deepcopy(analysis)
